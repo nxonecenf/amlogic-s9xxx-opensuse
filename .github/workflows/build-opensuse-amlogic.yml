@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       variant:
-        description: '1. Varian Sistem openSUSE'
+        description: '1. openSUSE system variant'
         required: true
         default: 'jeos'
         type: choice
@@ -17,7 +17,7 @@ on:
           - tumbleweed-xfce
           - tumbleweed-lxqt
       kernel:
-        description: '2. Cabang Kernel OPHUB'
+        description: '2. OPHUB kernel branch'
         required: true
         default: 'auto'
         type: choice
@@ -28,17 +28,12 @@ on:
           - '6.1'
           - '5.15'
       root_pass:
-        description: '3. Password default user root'
+        description: '3. Default password for the root user'
         required: true
         default: 'opensuse'
         type: string
-      release_per_stb:
-        description: '4. Buat juga file rilis terpisah per preset SoC & DTB STB populer'
-        required: false
-        default: false
-        type: boolean
       custom_base_url:
-        description: '5. Opsional: URL langsung file Armbian .img.gz'
+        description: '4. Optional: direct URL of an OPHUB Armbian .img.gz/.img.xz base image'
         required: false
         default: ''
         type: string
@@ -46,147 +41,129 @@ on:
 permissions:
   contents: write
 
+env:
+  OPHUB_REPO: ophub/amlogic-s9xxx-armbian
+
 jobs:
   build-opensuse:
     runs-on: ubuntu-24.04
+    timeout-minutes: 180
     steps:
-      - name: Checkout Fork Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Build & QEMU ARM64 Dependencies
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build and QEMU ARM64 dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             wget curl jq xz-utils gzip parted dosfstools e2fsprogs \
             qemu-user-static binfmt-support rsync
 
-      - name: Download & Extract OPHUB Base Image
+      - name: Verify QEMU ARM64 binfmt support
+        run: |
+          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
+            sudo update-binfmts --enable qemu-aarch64 || true
+          fi
+          if [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
+            sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null || true
+            sudo update-binfmts --enable qemu-aarch64 || true
+          fi
+          cat /proc/sys/fs/binfmt_misc/qemu-aarch64
+
+      - name: Download and extract OPHUB base image
         env:
           GH_TOKEN: ${{ github.token }}
           KERNEL_VER: ${{ inputs.kernel }}
           CUSTOM_URL: ${{ inputs.custom_base_url }}
         run: |
+          set -euo pipefail
           mkdir -p work && cd work
+
           if [ -n "$CUSTOM_URL" ]; then
             BASE_URL="$CUSTOM_URL"
           else
-            RELEASES_JSON=$(curl -sL -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/ophub/amlogic-s9xxx-armbian/releases?per_page=3")
+            # Collect server image assets from the latest OPHUB releases (paginated,
+            # because a release can hold far more than 100 assets).
+            : > assets.tsv
+            for id in $(gh api "repos/${OPHUB_REPO}/releases?per_page=10" --jq '.[] | select(.draft | not) | .id'); do
+              gh api --paginate "repos/${OPHUB_REPO}/releases/${id}/assets?per_page=100" \
+                --jq '.[] | select(.name | test("_server_.*\\.img\\.(gz|xz)$")) | [.name, .browser_download_url] | @tsv' \
+                >> assets.tsv || true
+            done
+            echo "Found $(wc -l < assets.tsv) candidate server images."
+
+            pick() { RE="$1" awk -F'\t' '$1 ~ ENVIRON["RE"] { print $2; exit }' assets.tsv; }
 
             if [ "$KERNEL_VER" = "auto" ]; then
-              BASE_URL=$(echo "$RELEASES_JSON" | jq -r \
-                '[.[].assets[] | select(.name | test("amlogic_s905x_.*_server_.*\\.img\\.gz$"; "i"))][0].browser_download_url // empty')
+              KERN_RE='[0-9]+\.[0-9]+\.[0-9]+'
             else
-              BASE_URL=$(echo "$RELEASES_JSON" | jq -r --arg kern "$KERNEL_VER" \
-                '[.[].assets[] | select(.name | test("amlogic_s905x_.*_" + $kern + "\\..*_server_.*\\.img\\.gz$"; "i"))][0].browser_download_url // empty')
+              KERN_RE="${KERNEL_VER//./\\.}\\.[0-9]+"
             fi
 
+            BASE_URL="$(pick "amlogic_s905x_.*_${KERN_RE}_server_")"
+            [ -n "$BASE_URL" ] || BASE_URL="$(pick "amlogic_[a-z0-9]+_.*_${KERN_RE}_server_")"
             if [ -z "$BASE_URL" ]; then
-              BASE_URL=$(echo "$RELEASES_JSON" | jq -r \
-                '[.[].assets[] | select(.name | test("amlogic_.*_server_.*\\.img\\.gz$"; "i"))][0].browser_download_url // empty')
+              echo "::warning::No image found for kernel '${KERNEL_VER}', falling back to any kernel."
+              BASE_URL="$(pick 'amlogic_s905x_.*_server_')"
+              [ -n "$BASE_URL" ] || BASE_URL="$(pick 'amlogic_[a-z0-9]+_.*_server_')"
             fi
           fi
 
           if [ -z "$BASE_URL" ]; then
-            echo "ERROR: Base image OPHUB tidak ditemukan."
+            echo "::error::Could not find an OPHUB base image. Use the 'custom_base_url' input."
             exit 1
           fi
 
-          echo "Mengunduh base image: $BASE_URL"
-          wget -q -O base-armbian.img.gz "$BASE_URL"
-          gunzip -f base-armbian.img.gz
+          echo "Downloading base image: $BASE_URL"
+          wget --tries=3 -q -O base-armbian.archive "$BASE_URL"
+          case "$BASE_URL" in
+            *.xz) xz -dc base-armbian.archive > base-armbian.img ;;
+            *)    gzip -dc base-armbian.archive > base-armbian.img ;;
+          esac
+          rm -f base-armbian.archive
+          ls -lh base-armbian.img
 
-      - name: Build Universal & Per-STB openSUSE Images
+      - name: Build universal openSUSE image
         env:
           VARIANT: ${{ inputs.variant }}
           ROOT_PASS: ${{ inputs.root_pass }}
-          PER_STB: ${{ inputs.release_per_stb }}
         run: |
-          chmod +x opensuse-builder/lib/*.sh opensuse-builder/scripts/*.sh
-          mkdir -p dist work/mnt_boot
+          set -euo pipefail
+          echo "::add-mask::$ROOT_PASS"
+          chmod +x opensuse-builder/lib/*.sh opensuse-builder/scripts/*.sh opensuse-builder/chroot/*.sh
+          mkdir -p dist
           cd work
 
           case "$VARIANT" in
-            jeos)
-              sudo -E ../opensuse-builder/scripts/build-opensuse-jeos.sh base-armbian.img
-              ;;
-            leap)
-              sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img server
-              ;;
-            leap-xfce)
-              sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img xfce
-              ;;
-            leap-lxqt)
-              sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img lxqt
-              ;;
-            tumbleweed)
-              sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img server
-              ;;
-            tumbleweed-xfce)
-              sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img xfce
-              ;;
-            tumbleweed-lxqt)
-              sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img lxqt
-              ;;
+            jeos)            sudo -E ../opensuse-builder/scripts/build-opensuse-jeos.sh base-armbian.img ;;
+            leap)            sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img server ;;
+            leap-xfce)       sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img xfce ;;
+            leap-lxqt)       sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img lxqt ;;
+            tumbleweed)      sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img server ;;
+            tumbleweed-xfce) sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img xfce ;;
+            tumbleweed-lxqt) sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img lxqt ;;
+            *) echo "::error::Unknown variant: $VARIANT"; exit 1 ;;
           esac
 
           rm -f base-armbian.img
 
-          RAW_IMG=$(ls openSUSE-*.img | head -n 1)
+          RAW_IMG="$(ls openSUSE-*.img | head -n 1)"
           UNIV_IMG="${RAW_IMG%.img}-Universal.img"
           mv "$RAW_IMG" "$UNIV_IMG"
 
-          # Jika opsi release_per_stb aktif, kloning & patch BOOTFS tiap preset STB/SoC
-          if [ "$PER_STB" = "true" ]; then
-            PRESETS=(
-              "s905x-b860h-v1-v2|u-boot-s905x-s912|/dtb/amlogic/meson-gxl-s905x-b860h.dtb"
-              "s905x-hg680p|u-boot-s905x-s912|/dtb/amlogic/meson-gxl-s905x-hg680p.dtb"
-              "s905x-p212|u-boot-s905x-s912|/dtb/amlogic/meson-gxl-s905x-p212.dtb"
-              "s905w-tx3-p281|u-boot-s905x-s912|/dtb/amlogic/meson-gxl-s905w-p281.dtb"
-              "s905x2-b860h-v5|u-boot-s905x2-s922|/dtb/amlogic/meson-g12a-b860h-v5.dtb"
-              "s905l3a-e900v22c-hg680fj|u-boot-s905x2-s922|/dtb/amlogic/meson-g12a-s905l3a-e900v22c.dtb"
-              "s905x3-x96maxplus|u-boot-s905x2-s922|/dtb/amlogic/meson-sm1-s905x3-x96-max-plus.dtb"
-              "s912-q200|u-boot-s905x-s912|/dtb/amlogic/meson-gxm-q200.dtb"
-            )
-
-            for item in "${PRESETS[@]}"; do
-              IFS='|' read -r LABEL UBOOT_SRC DTB_PATH <<< "$item"
-              TARGET_IMG="${UNIV_IMG%-Universal.img}-${LABEL}.img"
-              cp --sparse=auto "$UNIV_IMG" "$TARGET_IMG"
-
-              LOOP=$(sudo losetup -P --find --show "$TARGET_IMG")
-              sudo mount "${LOOP}p1" mnt_boot
-
-              if [ -f "mnt_boot${DTB_PATH}" ]; then
-                if [ -f "mnt_boot/${UBOOT_SRC}.bin" ]; then
-                  sudo cp -f "mnt_boot/${UBOOT_SRC}.bin" "mnt_boot/u-boot.ext"
-                elif [ -f "mnt_boot/${UBOOT_SRC}" ]; then
-                  sudo cp -f "mnt_boot/${UBOOT_SRC}" "mnt_boot/u-boot.ext"
-                fi
-                sudo sed -i "s|^FDT=.*|FDT=${DTB_PATH}|" mnt_boot/uEnv.txt
-                sudo umount mnt_boot
-                sudo losetup -d "$LOOP"
-
-                echo "Mengompresi preset $TARGET_IMG..."
-                xz -T0 -6 "$TARGET_IMG"
-                sha256sum "${TARGET_IMG}.xz" > "${TARGET_IMG}.xz.sha256"
-                mv "${TARGET_IMG}.xz" "${TARGET_IMG}.xz.sha256" ../dist/
-              else
-                echo "Lewati $LABEL: file $DTB_PATH tidak ada di cabang kernel ini."
-                sudo umount mnt_boot
-                sudo losetup -d "$LOOP"
-                rm -f "$TARGET_IMG"
-              fi
-            done
-          fi
-
-          # Kompresi image universal utama
-          echo "Mengompresi $UNIV_IMG..."
+          echo "Compressing $UNIV_IMG..."
           xz -T0 -6 "$UNIV_IMG"
           sha256sum "${UNIV_IMG}.xz" > "${UNIV_IMG}.xz.sha256"
           mv "${UNIV_IMG}.xz" "${UNIV_IMG}.xz.sha256" ../dist/
+          ls -lh ../dist
 
-      - name: Upload Build Artifact
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: opensuse-${{ inputs.variant }}-amlogic
@@ -201,10 +178,11 @@ jobs:
         run: |
           TAG="opensuse-${VARIANT}-$(date +%Y%m%d-%H%M)"
           cat <<EOF > release_notes.md
-          Image **openSUSE ${VARIANT^^} ARM64** berbasis kernel/bootloader OPHUB untuk STB Amlogic.
-          - **Filter Kernel:** \`${KERNEL_VER}\`
-          - **Login default:** \`root\` (sesuai password saat build)
-          - **Untuk file \`-Universal.img.xz\`:** Sesuaikan \`u-boot.ext\` dan baris \`FDT=\` pada \`uEnv.txt\` di partisi \`BOOTFS\` sebelum booting (lihat \`opensuse-builder/README.md\`).
+          **openSUSE ${VARIANT^^} ARM64** image for Amlogic set-top boxes, built on the OPHUB kernel and bootloader stack.
+
+          - **Kernel filter:** \`${KERNEL_VER}\`
+          - **Default login:** \`root\` (password set when the workflow was run)
+          - **Universal image:** before the first boot, copy the matching \`u-boot-*\` file to \`u-boot.ext\` and set the \`FDT=\` line in \`uEnv.txt\` on the \`BOOTFS\` partition. See the repository README and \`opensuse-builder/README.md\`.
           EOF
           gh release create "$TAG" dist/* \
             --title "openSUSE ${VARIANT^^} ARM64 - $(date +%Y-%m-%d)" \

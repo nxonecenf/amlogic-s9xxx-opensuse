@@ -1,0 +1,91 @@
+name: Sync Upstream OPHUB
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-upstream:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # A personal access token with the `workflow` scope is optional. Without it,
+          # upstream changes to .github/workflows are skipped (GITHUB_TOKEN cannot push them).
+          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+
+      - name: Resolve upstream repository
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          parent="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.parent.full_name // empty')"
+          branch="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.parent.default_branch // empty')"
+          if [ -z "$parent" ]; then
+            echo "::warning::Parent repository not detected, falling back to ophub/amlogic-s9xxx-armbian."
+            parent="ophub/amlogic-s9xxx-armbian"
+            branch="main"
+          fi
+          echo "Upstream: ${parent} (${branch})"
+          echo "repo=${parent}" >> "$GITHUB_OUTPUT"
+          echo "branch=${branch}" >> "$GITHUB_OUTPUT"
+
+      - name: Merge upstream changes
+        env:
+          UPSTREAM_REPO: ${{ steps.upstream.outputs.repo }}
+          UPSTREAM_BRANCH: ${{ steps.upstream.outputs.branch }}
+          HAS_PAT: ${{ secrets.UPSTREAM_SYNC_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then
+            echo "Fork is already up to date with upstream."
+            echo "Fork is already up to date with upstream." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Fork-specific files win on conflicts so our openSUSE builder is never overwritten.
+          git merge --no-commit --no-ff -X ours FETCH_HEAD || true
+
+          for f in $(git diff --name-only --diff-filter=U); do
+            if git checkout --ours -- "$f" 2>/dev/null; then
+              git add -- "$f"
+            else
+              git rm -q -- "$f"
+            fi
+          done
+
+          if [ "$HAS_PAT" != "true" ]; then
+            echo "No UPSTREAM_SYNC_TOKEN set: skipping upstream changes under .github/workflows."
+            git reset -q HEAD -- .github/workflows
+            git checkout -- .github/workflows
+            git clean -fdq -- .github/workflows
+          fi
+
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            git commit --no-edit -m "Merge upstream ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}"
+          else
+            echo "Nothing to merge."
+            exit 0
+          fi
+
+          if ! git push origin "HEAD:${GITHUB_REF_NAME}"; then
+            echo "::error::Push failed. Check branch protection rules, or set the UPSTREAM_SYNC_TOKEN secret."
+            exit 1
+          fi
+          echo "Synced with ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}." >> "$GITHUB_STEP_SUMMARY"

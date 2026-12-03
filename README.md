@@ -54,7 +54,7 @@ This separation ensures reliable hardware compatibility across Amlogic boards wh
    | **X96 Max Plus / H96 Max X3** | S905X3 | `FDT=/dtb/amlogic/meson-sm1-s905x3-x96-max-plus.dtb` | `meson-sm1-sei610.dtb` |
    | **Tanix TX6 / Beelink GT1** | S912 | `FDT=/dtb/amlogic/meson-gxm-q200.dtb` | `meson-gxm-q201.dtb` |
 
-> **Note:** If you download a board-specific release archive (such as `-s905x2-b860h-v5.img.xz`), steps 3 and 4 are already pre-configured and can be skipped.
+> **Note:** Releases contain a single Universal image per variant. There are no per-SoC or per-DTB archives, so steps 3 and 4 are always required.
 
 ---
 
@@ -103,13 +103,18 @@ This separation ensures reliable hardware compatibility across Amlogic boards wh
 ### Via GitHub Actions
 1. Navigate to the **Actions** tab in your forked repository.
 2. Select **Build openSUSE ARM for Amlogic STB** and click **Run workflow**.
-3. Choose the desired openSUSE variant, OPHUB kernel branch, and optionally check the preset option to generate board-specific release archives alongside the Universal image.
+3. Choose the openSUSE variant, the OPHUB kernel branch and the root password. The workflow publishes one Universal image per run.
+
+### Keeping the Fork in Sync
+The **Sync Upstream OPHUB** workflow merges `ophub/amlogic-s9xxx-armbian` daily and never overwrites this fork's own files. Upstream changes under `.github/workflows` are only merged when a personal access token with the `workflow` scope is stored in the `UPSTREAM_SYNC_TOKEN` repository secret.
 
 ### Locally on Linux (Debian / Ubuntu)
 ```bash
 sudo apt update && sudo apt install -y \
   wget xz-utils parted dosfstools e2fsprogs qemu-user-static binfmt-support rsync
 
-chmod +x opensuse-builder/lib/*.sh opensuse-builder/scripts/*.sh
-sudo ./opensuse-builder/scripts/build-opensuse-jeos.sh Armbian_ophub_base.img
+chmod +x opensuse-builder/lib/*.sh opensuse-builder/scripts/*.sh opensuse-builder/chroot/*.sh
+sudo -E ./opensuse-builder/scripts/build-opensuse-jeos.sh Armbian_ophub_base.img
 ```
+
+See [`opensuse-builder/README.md`](opensuse-builder/README.md) for details.
