@@ -12,3 +12,12 @@ npm-debug.log*
 *.orig
 *~
 \#*#
+
+# openSUSE Builder local artifacts
+*.img
+*.img.gz
+*.img.xz
+*.tar.xz
+*.sha256
+work/
+dist/
