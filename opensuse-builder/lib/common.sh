@@ -95,14 +95,17 @@ prepare_rootfs_and_image() {
   mkdir -p "$MNT_ROOT" "$WORK/backup/modules" "$WORK/backup/firmware"
   mount "${LOOP}p2" "$MNT_ROOT"
 
+  # Use `cp -a` (never `-L`): OPHUB images ship dangling symlinks such as
+  # /usr/lib/modules/<ver>/build -> /usr/src/linux-headers-<ver> and firmware
+  # alias links. Dereferencing them aborts the copy with "cannot stat .../build".
   for mdir in "$MNT_ROOT/usr/lib/modules" "$MNT_ROOT/lib/modules"; do
     if [[ -d "$mdir" && ! -L "$(dirname "$mdir")" ]]; then
-      cp -aL "$mdir/." "$WORK/backup/modules/"
+      cp -a "$mdir/." "$WORK/backup/modules/"
     fi
   done
   for fdir in "$MNT_ROOT/usr/lib/firmware" "$MNT_ROOT/lib/firmware"; do
     if [[ -d "$fdir" && ! -L "$(dirname "$fdir")" ]]; then
-      cp -aL "$fdir/." "$WORK/backup/firmware/"
+      cp -a "$fdir/." "$WORK/backup/firmware/"
     fi
   done
   umount "$MNT_ROOT"
