@@ -4,6 +4,15 @@ on:
   schedule:
     - cron: '0 2 * * *'
   workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: 'Upstream repository (owner/name); empty = detect fork source'
+        required: false
+        default: ''
+      upstream_branch:
+        description: 'Upstream branch; empty = use the upstream default branch'
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -28,16 +37,36 @@ jobs:
         id: upstream
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_REPO: ${{ inputs.upstream_repo }}
+          INPUT_BRANCH: ${{ inputs.upstream_branch }}
         run: |
-          parent="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.parent.full_name // empty')"
-          branch="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.parent.default_branch // empty')"
-          if [ -z "$parent" ]; then
-            echo "::warning::Parent repository not detected, falling back to ophub/amlogic-s9xxx-armbian."
-            parent="ophub/amlogic-s9xxx-armbian"
-            branch="main"
+          set -euo pipefail
+          repo="$INPUT_REPO"
+          branch="$INPUT_BRANCH"
+
+          # This repository is a fork of a fork. GitHub's "Sync fork" button and
+          # the merge-upstream API only ever follow the immediate parent, which
+          # can be stale. Prefer the fork's *source* (the real OPHUB repo) so we
+          # actually receive upstream commits.
+          parent="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.parent.full_name // empty' || true)"
+          source="$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.source.full_name // empty' || true)"
+
+          if [[ -z "$repo" ]]; then
+            repo="$source"
+            if [[ -z "$repo" ]]; then
+              echo "::warning::Fork source not detected, falling back to ophub/amlogic-s9xxx-armbian."
+              repo="ophub/amlogic-s9xxx-armbian"
+            fi
           fi
-          echo "Upstream: ${parent} (${branch})"
-          echo "repo=${parent}" >> "$GITHUB_OUTPUT"
+          if [[ -z "$branch" ]]; then
+            branch="$(gh api "repos/${repo}" --jq '.default_branch' 2>/dev/null || true)"
+            [[ -n "$branch" ]] || branch="main"
+          fi
+
+          echo "Fork parent: ${parent:-none}"
+          echo "Fork source: ${source:-none}"
+          echo "Selected upstream: ${repo} (${branch})"
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
           echo "branch=${branch}" >> "$GITHUB_OUTPUT"
 
       - name: Merge upstream changes
