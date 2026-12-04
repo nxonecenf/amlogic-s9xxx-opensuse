@@ -39,7 +39,7 @@ download_rootfs() {
   local url
   for url in $ROOTFS_URL; do
     echo "Trying rootfs: $url"
-    if wget --tries=3 -q --show-progress -O "$ROOTFS_TAR" "$url"; then
+    if wget --tries=3 --timeout=60 -q --show-progress -O "$ROOTFS_TAR" "$url"; then
       return 0
     fi
     echo "[WARN] Download failed: $url"
@@ -52,7 +52,7 @@ download_rootfs() {
 patch_boot_partition() {
   mkdir -p "$MNT_BOOT"
   mount "${LOOP}p1" "$MNT_BOOT"
-  local f
+  local f patched=0
   for f in "$MNT_BOOT/uEnv.txt" "$MNT_BOOT/extlinux/extlinux.conf"; do
     [[ -f "$f" ]] || continue
     sed -i -E \
@@ -60,7 +60,12 @@ patch_boot_partition() {
       -e 's/[[:space:]]+rootflags=[^[:space:]]+//g' \
       -e "s/root=UUID=[^[:space:]]+/root=UUID=${ROOT_UUID}/g" \
       "$f"
+    echo "  patched $(basename "$f") (root=UUID=${ROOT_UUID})"
+    patched=1
   done
+  if [[ "$patched" -eq 0 ]]; then
+    echo "[WARN] No uEnv.txt/extlinux.conf found on BOOTFS; boot args were left unchanged."
+  fi
   sync
   umount "$MNT_BOOT"
 }
@@ -76,6 +81,11 @@ prepare_rootfs_and_image() {
 
   echo "[2/6] Cloning base image & expanding root partition (+${EXTRA_MB}MB)..."
   cp --sparse=auto "$BASE_IMG" "$OUT_IMG"
+  # The workflow sets this so the multi-GB base image does not sit next to the
+  # clone during the build (GitHub runners have limited disk space).
+  if [[ "${REMOVE_BASE_AFTER_COPY:-0}" == "1" && "$BASE_IMG" != "$OUT_IMG" ]]; then
+    rm -f -- "$BASE_IMG"
+  fi
   truncate -s "+${EXTRA_MB}M" "$OUT_IMG"
   parted -s "$OUT_IMG" resizepart 2 100%
 
@@ -83,11 +93,18 @@ prepare_rootfs_and_image() {
   partprobe "$LOOP" 2>/dev/null || true
   udevadm settle 2>/dev/null || sleep 2
 
-  BOOT_UUID="$(blkid -s UUID -o value "${LOOP}p1" || true)"
-  BOOT_TYPE="$(blkid -s TYPE -o value "${LOOP}p1" || true)"
-  ROOT_UUID="$(blkid -s UUID -o value "${LOOP}p2" || true)"
+  # Partition device nodes can take a moment to appear on busy CI runners.
+  local try
+  for try in $(seq 1 20); do
+    BOOT_UUID="$(blkid -s UUID -o value "${LOOP}p1" || true)"
+    BOOT_TYPE="$(blkid -s TYPE -o value "${LOOP}p1" || true)"
+    ROOT_UUID="$(blkid -s UUID -o value "${LOOP}p2" || true)"
+    [[ -n "$BOOT_UUID" && -n "$BOOT_TYPE" && -n "$ROOT_UUID" ]] && break
+    sleep 1
+  done
   if [[ -z "$BOOT_UUID" || -z "$ROOT_UUID" || -z "$BOOT_TYPE" ]]; then
     echo "[ERROR] Could not read partition UUIDs. Is the base image an OPHUB image with BOOT/ROOTFS partitions?"
+    ls -l "${LOOP}"* 2>/dev/null || true
     exit 1
   fi
 
@@ -108,6 +125,7 @@ prepare_rootfs_and_image() {
       cp -a "$fdir/." "$WORK/backup/firmware/"
     fi
   done
+  sync
   umount "$MNT_ROOT"
 
   echo "[4/6] Formatting root partition as ext4 (preserving UUID: $ROOT_UUID)..."
@@ -139,6 +157,10 @@ run_in_chroot() {
 
   HOST_ARCH="$(uname -m)"
   if [[ "$HOST_ARCH" != "aarch64" ]]; then
+    if [[ ! -x /usr/bin/qemu-aarch64-static ]]; then
+      echo "[ERROR] /usr/bin/qemu-aarch64-static is missing. Install the qemu-user-static package."
+      exit 1
+    fi
     install -m 0755 /usr/bin/qemu-aarch64-static "$MNT_ROOT/usr/bin/qemu-aarch64-static"
   fi
 
@@ -146,13 +168,18 @@ run_in_chroot() {
   if [[ -s /run/systemd/resolve/resolv.conf ]]; then
     resolv_src="/run/systemd/resolve/resolv.conf"
   fi
+  if [[ ! -s "$resolv_src" ]]; then
+    echo "[ERROR] Host $resolv_src is empty; cannot configure DNS inside the chroot."
+    exit 1
+  fi
+  mkdir -p "$MNT_ROOT/etc"
   if [[ -e "$MNT_ROOT/etc/resolv.conf" || -L "$MNT_ROOT/etc/resolv.conf" ]]; then
     cp -P "$MNT_ROOT/etc/resolv.conf" "$WORK/resolv.conf.orig"
   fi
   rm -f "$MNT_ROOT/etc/resolv.conf"
   cp "$resolv_src" "$MNT_ROOT/etc/resolv.conf"
 
-  mkdir -p "$MNT_ROOT/tmp"
+  mkdir -p "$MNT_ROOT/tmp" "$MNT_ROOT/dev/pts" "$MNT_ROOT/proc" "$MNT_ROOT/sys"
   install -m 0755 "$script_file" "$MNT_ROOT/tmp/provision.sh"
 
   mount --bind /dev "$MNT_ROOT/dev"
@@ -162,6 +189,7 @@ run_in_chroot() {
 
   chroot "$MNT_ROOT" /usr/bin/env "ROOT_PASS=${ROOT_PASS}" "$@" /bin/bash /tmp/provision.sh
 
+  sync
   for d in dev/pts dev proc sys; do
     umount -lf "$MNT_ROOT/$d" 2>/dev/null || true
   done
