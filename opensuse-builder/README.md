@@ -36,7 +36,12 @@ sudo -E ./opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img xfce
 
 An optional last argument accepts a local rootfs `.tar.xz` instead of downloading one.
 
+Set `REMOVE_BASE_AFTER_COPY=1` to delete the input image as soon as it has been
+cloned (useful in CI to keep disk usage down).
+
 ## Notes
 
-- Optional packages that do not exist on a given openSUSE release are skipped with a `[provision] WARN` line instead of failing the build. Required ones (`NetworkManager`, `openssh`, and the desktop pattern) still fail loudly.
+- Optional packages that do not exist on a given openSUSE release are skipped with a `[provision] WARN` line instead of failing the build. If a desktop pattern is missing, a minimal set of desktop packages is installed instead.
 - `kernel-*`, `u-boot-*` and `grub2*` are locked so the OPHUB boot chain is never replaced.
+- Kernel modules and firmware are copied with `cp -a`, so dangling symlinks in the OPHUB image (for example `modules/<ver>/build` pointing at absent kernel headers) do not abort the build.
+- The GitHub workflow saves the complete build output to `build.log` and uploads it as the `build-log-<variant>` artifact, including on failure.

@@ -108,6 +108,8 @@ This separation ensures reliable hardware compatibility across Amlogic boards wh
 ### Keeping the Fork in Sync
 The **Sync Upstream OPHUB** workflow merges `ophub/amlogic-s9xxx-armbian` daily and never overwrites this fork's own files. Upstream changes under `.github/workflows` are only merged when a personal access token with the `workflow` scope is stored in the `UPSTREAM_SYNC_TOKEN` repository secret.
 
+This repository is a fork of another fork. GitHub's own **Sync fork** button (and the `merge-upstream` API) only follows the *immediate parent*, which can lag behind OPHUB. The workflow therefore reads the fork's `source` repository and merges OPHUB directly; you can also pass `upstream_repo` / `upstream_branch` when running it manually.
+
 ### Locally on Linux (Debian / Ubuntu)
 ```bash
 sudo apt update && sudo apt install -y \
