@@ -1,4 +1,4 @@
-![Amlogic S9XXX openSUSE Banner](banner.jpg)
+![Amlogic S9XXX openSUSE Banner](assets/banner.jpg)
 # openSUSE ARM64 All-in-One for Amlogic TV Boxes
 
 This repository provides automated builders for creating **openSUSE ARM64 All-in-One** images compatible with a wide range of Amlogic-based TV boxes and set-top boxes (S905, S905X, S905W, S905L/L3A, S905X2, S905X3, S912, S922X, and more). A single **Universal** image includes the complete set of Amlogic bootloaders and Device Tree Blobs (DTBs), requiring only a quick configuration edit in the boot partition before first boot.
