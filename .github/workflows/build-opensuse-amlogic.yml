@@ -164,6 +164,12 @@ jobs:
             esac
           ) 2>&1 | tee ../build.log
 
+          # The build ran under sudo, so everything it produced (the .img) is
+          # owned by root. Hand it back to the runner user, otherwise xz fails
+          # with "Cannot set the file group: Operation not permitted" when it
+          # replaces the root-owned image with the compressed file.
+          sudo chown -R "$(id -u):$(id -g)" .
+
           rm -f base-armbian.img
 
           shopt -s nullglob
