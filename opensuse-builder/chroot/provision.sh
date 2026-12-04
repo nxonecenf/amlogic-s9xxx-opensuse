@@ -31,8 +31,33 @@ zy() {
 zy_optional() {
   local p
   for p in "$@"; do
-    zy install --no-recommends "$p" || log "WARN: optional package '$p' skipped"
+    zy install --no-recommends --allow-downgrade --force-resolution "$p" \
+      || log "WARN: optional package '$p' skipped"
   done
+}
+
+# Install essential packages with solver flexibility.
+#
+# Point releases of openSUSE Leap sometimes publish an inconsistent repo index
+# for a few hours (e.g. Leap 16.1 shipped openssh-clients pinned to an older
+# crypto-policies build than the one already in the base image). A plain
+# "zypper install" then aborts with code 4 and asks which conflict solution to
+# pick, which kills the unattended build. Let the solver pick a working
+# solution (downgrades allowed) instead, and fall back to one-by-one installs.
+zy_solve() {
+  local p
+  if zy install --no-recommends --allow-downgrade --force-resolution "$@"; then
+    return 0
+  fi
+  log "WARN: flexible install of ($*) failed, retrying package by package"
+  for p in "$@"; do
+    zy install --no-recommends --allow-downgrade --force-resolution "$p" \
+      || log "WARN: package '$p' skipped after solver conflict"
+  done
+}
+
+have_sshd() {
+  [[ -x /usr/sbin/sshd || -x /usr/bin/sshd ]] || command -v sshd >/dev/null 2>&1
 }
 
 unit_exists() {
@@ -69,18 +94,35 @@ fi
 
 # ---- Base packages ---------------------------------------------------------
 if [[ "$DISTRO" == "jeos" ]]; then
-  zy install --no-recommends openssh
-  zy_optional openssh-server iproute2 iputils ca-certificates nano sudo kmod \
+  zy_solve openssh openssh-server
+  zy_optional iproute2 iputils ca-certificates nano sudo kmod \
     systemd-network systemd-resolved shadow
 else
-  zy install --no-recommends NetworkManager openssh
-  zy_optional NetworkManager-tui wpa_supplicant openssh-server chrony sudo \
+  zy_solve NetworkManager openssh openssh-server
+  zy_optional NetworkManager-tui wpa_supplicant chrony sudo \
     bash-completion curl wget htop nano tar gzip xz zstd iproute2 iputils \
     usbutils pciutils kmod shadow
   if [[ "$DISTRO" == "leap" ]]; then
     zy_optional firewalld
   fi
 fi
+
+# Never ship an image without SSH: if the solver could not install it, stop now
+# instead of producing a headless box that cannot be reached over the network.
+if ! have_sshd; then
+  log "WARN: sshd missing, retrying with an explicit crypto-policies downgrade"
+  zy install --no-recommends --allow-downgrade --force-resolution \
+    crypto-policies crypto-policies-scripts openssh-clients openssh-server \
+    || log "WARN: crypto-policies downgrade retry failed"
+  if ! have_sshd; then
+    zy install --no-recommends --allow-downgrade --force-resolution openssh || true
+  fi
+fi
+if ! have_sshd; then
+  log "ERROR: sshd is missing after package installation; cannot continue"
+  exit 1
+fi
+log "OpenSSH server present: $(command -v sshd 2>/dev/null || echo /usr/sbin/sshd)"
 
 # ---- Root password ---------------------------------------------------------
 if command -v chpasswd >/dev/null 2>&1; then
@@ -119,7 +161,7 @@ if [[ "$DISTRO" != "jeos" && "$MODE" != "server" ]]; then
     xfce) PATTERN="xfce" ;;
     *) log "ERROR: unknown MODE '$MODE'"; exit 1 ;;
   esac
-  if ! zy install --no-recommends -t pattern "$PATTERN"; then
+  if ! zy install --no-recommends --allow-downgrade --force-resolution -t pattern "$PATTERN"; then
     log "WARN: pattern '$PATTERN' is unavailable, installing a minimal desktop instead"
     case "$PATTERN" in
       xfce) zy_optional xfce4-session xfwm4 xfdesktop xfce4-panel thunar dbus-1-x11 ;;
