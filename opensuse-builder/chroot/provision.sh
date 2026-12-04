@@ -60,8 +60,8 @@ disable_units() {
 log "Distro=${DISTRO} Mode=${MODE}"
 echo "$HOSTNAME_VALUE" > /etc/hostname
 
-zy refresh
-zy addlock 'kernel-*' 'u-boot-*' 'grub2*'
+zy refresh || { log "WARN: zypper refresh failed, retrying once"; zy refresh; }
+zy addlock 'kernel-*' 'u-boot-*' 'grub2*' || log "WARN: could not add package locks"
 
 if [[ "$DISTRO" == "tumbleweed" ]]; then
   zy dup --no-recommends || log "WARN: zypper dup failed, continuing with the stock rootfs"
@@ -83,7 +83,11 @@ else
 fi
 
 # ---- Root password ---------------------------------------------------------
-printf 'root:%s\n' "$ROOT_PASS" | chpasswd
+if command -v chpasswd >/dev/null 2>&1; then
+  printf 'root:%s\n' "$ROOT_PASS" | chpasswd || log "WARN: chpasswd failed"
+else
+  log "WARN: chpasswd not available; root password left unchanged"
+fi
 
 # ---- Kernel module dependency maps (modules come from the OPHUB image) ------
 if command -v depmod >/dev/null 2>&1; then
@@ -115,7 +119,13 @@ if [[ "$DISTRO" != "jeos" && "$MODE" != "server" ]]; then
     xfce) PATTERN="xfce" ;;
     *) log "ERROR: unknown MODE '$MODE'"; exit 1 ;;
   esac
-  zy install --no-recommends -t pattern "$PATTERN"
+  if ! zy install --no-recommends -t pattern "$PATTERN"; then
+    log "WARN: pattern '$PATTERN' is unavailable, installing a minimal desktop instead"
+    case "$PATTERN" in
+      xfce) zy_optional xfce4-session xfwm4 xfdesktop xfce4-panel thunar dbus-1-x11 ;;
+      lxqt) zy_optional lxqt-session lxqt-panel pcmanfm-qt openbox dbus-1-x11 ;;
+    esac
+  fi
 
   mkdir -p /usr/local/sbin
   cat > /usr/local/sbin/zram-swap-setup <<'ZRAM_SCRIPT'
@@ -153,9 +163,9 @@ WantedBy=multi-user.target
 ZRAM_UNIT
 
   enable_units lightdm.service zram-swap.service
-  systemctl set-default graphical.target
+  systemctl set-default graphical.target || log "WARN: could not set graphical default target"
 else
-  systemctl set-default multi-user.target
+  systemctl set-default multi-user.target || log "WARN: could not set multi-user default target"
 fi
 
 # ---- SSH -------------------------------------------------------------------

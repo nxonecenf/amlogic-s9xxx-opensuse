@@ -41,27 +41,35 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: opensuse-${{ github.ref }}-${{ inputs.variant }}
+  cancel-in-progress: false
+
 env:
   OPHUB_REPO: ophub/amlogic-s9xxx-armbian
 
 jobs:
   build-opensuse:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 300
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Free up disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+            /opt/az /usr/lib/jvm /usr/local/.ghcup || true
           sudo apt-get clean
           df -h /
 
       - name: Install build and QEMU ARM64 dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             wget curl jq xz-utils gzip parted dosfstools e2fsprogs \
             qemu-user-static binfmt-support rsync
 
@@ -121,7 +129,7 @@ jobs:
           fi
 
           echo "Downloading base image: $BASE_URL"
-          wget --tries=3 -q -O base-armbian.archive "$BASE_URL"
+          wget --tries=3 --timeout=60 -q -O base-armbian.archive "$BASE_URL"
           case "$BASE_URL" in
             *.xz) xz -dc base-armbian.archive > base-armbian.img ;;
             *)    gzip -dc base-armbian.archive > base-armbian.img ;;
@@ -133,6 +141,7 @@ jobs:
         env:
           VARIANT: ${{ inputs.variant }}
           ROOT_PASS: ${{ inputs.root_pass }}
+          REMOVE_BASE_AFTER_COPY: '1'
         run: |
           set -euo pipefail
           echo "::add-mask::$ROOT_PASS"
@@ -140,20 +149,31 @@ jobs:
           mkdir -p dist
           cd work
 
-          case "$VARIANT" in
-            jeos)            sudo -E ../opensuse-builder/scripts/build-opensuse-jeos.sh base-armbian.img ;;
-            leap)            sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img server ;;
-            leap-xfce)       sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img xfce ;;
-            leap-lxqt)       sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img lxqt ;;
-            tumbleweed)      sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img server ;;
-            tumbleweed-xfce) sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img xfce ;;
-            tumbleweed-lxqt) sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img lxqt ;;
-            *) echo "::error::Unknown variant: $VARIANT"; exit 1 ;;
-          esac
+          # Stream the whole build to a log so a failed run can be inspected
+          # from the "build-log" artifact even when the console log is huge.
+          (
+            case "$VARIANT" in
+              jeos)            sudo -E ../opensuse-builder/scripts/build-opensuse-jeos.sh base-armbian.img ;;
+              leap)            sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img server ;;
+              leap-xfce)       sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img xfce ;;
+              leap-lxqt)       sudo -E ../opensuse-builder/scripts/build-opensuse-leap.sh base-armbian.img lxqt ;;
+              tumbleweed)      sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img server ;;
+              tumbleweed-xfce) sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img xfce ;;
+              tumbleweed-lxqt) sudo -E ../opensuse-builder/scripts/build-opensuse-tumbleweed.sh base-armbian.img lxqt ;;
+              *) echo "::error::Unknown variant: $VARIANT"; exit 1 ;;
+            esac
+          ) 2>&1 | tee ../build.log
 
           rm -f base-armbian.img
 
-          RAW_IMG="$(ls openSUSE-*.img | head -n 1)"
+          shopt -s nullglob
+          imgs=(openSUSE-*.img)
+          if (( ${#imgs[@]} != 1 )); then
+            echo "::error::Expected exactly one openSUSE-*.img, found ${#imgs[@]}"
+            ls -lh
+            exit 1
+          fi
+          RAW_IMG="${imgs[0]}"
           UNIV_IMG="${RAW_IMG%.img}-Universal.img"
           mv "$RAW_IMG" "$UNIV_IMG"
 
@@ -162,6 +182,15 @@ jobs:
           sha256sum "${UNIV_IMG}.xz" > "${UNIV_IMG}.xz.sha256"
           mv "${UNIV_IMG}.xz" "${UNIV_IMG}.xz.sha256" ../dist/
           ls -lh ../dist
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ inputs.variant }}
+          path: build.log
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
